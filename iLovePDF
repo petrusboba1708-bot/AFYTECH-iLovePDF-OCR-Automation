@@ -1,0 +1,343 @@
+# -*- coding: utf-8 -*-
+"""
+AFYTECH iLovePDF OCR Automation (Hidden Background Version)
+Tkinter + Playwright
+Runs browser invisibly in background
+
+Install:
+pip install playwright ttkbootstrap
+playwright install chromium
+"""
+
+import os
+import time
+import queue
+import shutil
+import threading
+import tkinter as tk
+
+from pathlib import Path
+from datetime import datetime
+from tkinter import filedialog, messagebox
+
+import ttkbootstrap as tb
+from ttkbootstrap.constants import *
+from playwright.sync_api import sync_playwright
+
+# =====================================================
+# CONFIG
+# =====================================================
+
+APP_NAME = "AFYTECH Hidden OCR Automation"
+TARGET_URL = "https://www.ilovepdf.com/ocr-pdf"
+
+BASE_DIR = Path.home() / "Downloads"
+OUT_DIR = BASE_DIR / "OCR_RESULT"
+TMP_DIR = BASE_DIR / "OCR_TEMP"
+
+os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(TMP_DIR, exist_ok=True)
+
+# =====================================================
+# HELPERS
+# =====================================================
+
+def ts():
+    return datetime.now().strftime("%H:%M:%S")
+
+def fname(path):
+    return os.path.basename(path)
+
+# =====================================================
+# MAIN APP
+# =====================================================
+
+class OCRApp:
+
+    def __init__(self):
+
+        self.root = tb.Window(themename="flatly")
+        self.root.title(APP_NAME)
+        self.root.geometry("1080x760")
+
+        self.files = []
+        self.logs = queue.Queue()
+        self.running = False
+
+        self.status = tk.StringVar(value="Idle")
+        self.percent = tk.StringVar(value="0%")
+
+        self.build_ui()
+        self.log_loop()
+
+    # =================================================
+
+    def build_ui(self):
+
+        top = tb.Frame(self.root, padding=15)
+        top.pack(fill="x")
+
+        tb.Label(
+            top,
+            text="iLovePDF OCR Hidden Background",
+            font=("Segoe UI", 24, "bold")
+        ).pack(anchor="w")
+
+        tb.Label(
+            top,
+            text="Playwright Headless • Works in Background",
+            font=("Segoe UI", 10)
+        ).pack(anchor="w", pady=(0, 10))
+
+        # files
+        box = tb.Labelframe(self.root, text=" Files ", padding=12)
+        box.pack(fill="x", padx=15, pady=8)
+
+        self.lb = tk.Listbox(box, height=8, font=("Segoe UI", 10))
+        self.lb.pack(fill="x")
+
+        row = tb.Frame(box)
+        row.pack(fill="x", pady=8)
+
+        tb.Button(
+            row,
+            text="Add PDF",
+            bootstyle="primary",
+            command=self.add_files
+        ).pack(side="left", padx=3)
+
+        tb.Button(
+            row,
+            text="Clear",
+            bootstyle="secondary",
+            command=self.clear_files
+        ).pack(side="left", padx=3)
+
+        tb.Button(
+            row,
+            text="Open Output",
+            bootstyle="success",
+            command=self.open_output
+        ).pack(side="left", padx=3)
+
+        tb.Button(
+            row,
+            text="Start OCR",
+            bootstyle="warning",
+            command=self.start
+        ).pack(side="right", padx=3)
+
+        # progress
+        pg = tb.Labelframe(self.root, text=" Progress ", padding=12)
+        pg.pack(fill="x", padx=15, pady=8)
+
+        tb.Label(pg, textvariable=self.status).pack(anchor="w")
+
+        self.pb = tb.Progressbar(pg)
+        self.pb.pack(fill="x", pady=8)
+
+        tb.Label(
+            pg,
+            textvariable=self.percent,
+            font=("Segoe UI", 11, "bold")
+        ).pack(anchor="e")
+
+        # logs
+        lg = tb.Labelframe(self.root, text=" Logs ", padding=12)
+        lg.pack(fill="both", expand=True, padx=15, pady=8)
+
+        self.txt = tk.Text(
+            lg,
+            font=("Consolas", 10)
+        )
+        self.txt.pack(fill="both", expand=True)
+
+    # =================================================
+
+    def log(self, msg):
+        self.logs.put(f"[{ts()}] {msg}")
+
+    def log_loop(self):
+
+        while not self.logs.empty():
+            x = self.logs.get()
+            self.txt.insert("end", x + "\n")
+            self.txt.see("end")
+
+        self.root.after(120, self.log_loop)
+
+    # =================================================
+
+    def set_progress(self, val):
+        self.pb["value"] = val
+        self.percent.set(str(int(val)) + "%")
+        self.root.update_idletasks()
+
+    # =================================================
+    # FILES
+    # =================================================
+
+    def add_files(self):
+
+        files = filedialog.askopenfilenames(
+            filetypes=[("PDF Files", "*.pdf")]
+        )
+
+        for f in files:
+            if f not in self.files:
+                self.files.append(f)
+                self.lb.insert("end", f)
+
+    def clear_files(self):
+        self.files.clear()
+        self.lb.delete(0, "end")
+
+    def open_output(self):
+        if os.name == "nt":
+            os.startfile(OUT_DIR)
+        else:
+            os.system(f'open "{OUT_DIR}"')
+
+    # =================================================
+    # START
+    # =================================================
+
+    def start(self):
+
+        if self.running:
+            return
+
+        if not self.files:
+            messagebox.showwarning("Info", "Tambahkan file PDF dulu.")
+            return
+
+        self.running = True
+
+        threading.Thread(
+            target=self.run_batch,
+            daemon=True
+        ).start()
+
+    # =================================================
+
+    def run_batch(self):
+
+        total = len(self.files)
+
+        for i, file in enumerate(self.files, start=1):
+
+            try:
+                self.process_file(file, i, total)
+            except Exception as e:
+                self.log("ERROR: " + str(e))
+
+        self.running = False
+        self.status.set("Done")
+        self.set_progress(100)
+        self.log("SEMUA FILE SELESAI")
+
+    # =================================================
+    # OCR PROCESS (HEADLESS)
+    # =================================================
+
+    def process_file(self, pdf_path, idx, total):
+
+        name = fname(pdf_path)
+
+        self.status.set(f"{idx}/{total} {name}")
+        self.log("Start: " + name)
+        self.set_progress(5)
+
+        with sync_playwright() as p:
+
+            # BACKGROUND MODE
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage"
+                ]
+            )
+
+            context = browser.new_context(
+                accept_downloads=True
+            )
+
+            page = context.new_page()
+
+            # open site
+            page.goto(TARGET_URL, timeout=120000)
+            self.log("Website opened")
+            self.set_progress(15)
+
+            # upload file
+            page.set_input_files("input[type=file]", pdf_path)
+            self.log("File uploaded")
+            self.set_progress(35)
+
+            time.sleep(3)
+
+            # click OCR / convert
+            clicked = False
+
+            selectors = [
+                "button:has-text('Convert')",
+                "button:has-text('OCR')",
+                "button:has-text('Convert to searchable PDF')",
+                ".processTask"
+            ]
+
+            for s in selectors:
+                try:
+                    page.locator(s).click(timeout=5000)
+                    clicked = True
+                    break
+                except:
+                    pass
+
+            if not clicked:
+                browser.close()
+                raise Exception("Tombol convert tidak ditemukan")
+
+            self.log("OCR processing...")
+            self.set_progress(55)
+
+            # wait until download page
+            page.wait_for_url("**/download/**", timeout=600000)
+
+            self.log("Download page detected")
+
+            # capture download
+            with page.expect_download(timeout=600000) as dl:
+                try:
+                    page.locator("a:has-text('Download')").click()
+                except:
+                    page.locator("a").first.click()
+
+            download = dl.value
+
+            temp_path = TMP_DIR / download.suggested_filename
+            download.save_as(str(temp_path))
+
+            self.set_progress(90)
+
+            final_name = name.replace(".pdf", "_searchable.pdf")
+            final_path = OUT_DIR / final_name
+
+            shutil.move(str(temp_path), str(final_path))
+
+            self.log("Saved: " + str(final_path))
+            self.set_progress(100)
+
+            browser.close()
+
+    # =================================================
+
+    def run(self):
+        self.root.mainloop()
+
+# =====================================================
+
+if __name__ == "__main__":
+    OCRApp().run()
